@@ -1,0 +1,358 @@
+---
+title: "Convolution in Two Methods"
+subtitle: "The Renewal Equation & Delay-Adjusted CFR"
+author: "Epiverse-TRACE"
+format:
+  revealjs:
+    theme: simple
+    slide-number: true
+    embed-resources: true   # single self-contained HTML file when rendered
+    fig-width: 8.5
+    fig-height: 3.4
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r setup}
+library(ggplot2)
+library(patchwork)  # side-by-side static plots for the renewal slide
+library(cowplot)    # side-by-side static plots for the CFR slide, matches source Rmd
+
+# ---------------------------------------------------------------------------
+# SHARED DATA. These vectors are the single source of truth: the static
+# ggplot charts below AND the interactive fragment-built equations later on
+# both read from them. Change a number here and every representation of it
+# on every slide updates together.
+# ---------------------------------------------------------------------------
+
+# Renewal equation ------------------------------------------------------
+I     <- c(5, 7, 4, 3, 10)      # I_1 .. I_5 (daily incidence)
+omega <- c(0.2, 0.4, 0.3, 0.1)  # omega(1) .. omega(4), generation-time PMF
+
+# Delay-adjusted CFR ------------------------------------------------------
+cases  <- c(5, 7, 4, 3)         # c_0 .. c_3 (daily incident cases, by onset day)
+deaths <- c(1, 1, 3, 2)         # daily deaths, d_0 .. d_3 (see note on this slide)
+delay  <- c(0.2, 0.4, 0.3, 0.1) # f_0 .. f_3, onset-to-death PMF
+cumF   <- cumsum(delay)         # F_0 .. F_3, cumulative onset-to-death distribution
+```
+
+```{=html}
+<style>
+/* Shared look for both step-through slides. Kept close to the standalone
+   HTML widgets so the deck and the tutorial embeds read as the same
+   visual language. */
+.row{ display:flex; align-items:flex-end; gap:8px; height:110px; margin:6px 0; border-bottom:1px solid #ccc; }
+.axis{ display:flex; gap:8px; margin:2px 0 16px; }
+.axis span{ flex:1; text-align:center; font-size:0.7em; color:#888; }
+
+.step-container{ display:flex; gap:24px; align-items:flex-start; }
+.step-block{ flex:1; min-width:0; }
+
+.stack-col{ flex:1; display:flex; flex-direction:column-reverse; gap:2px; align-items:center; }
+.unit{ width:70%; height:13px; background:#555; border-radius:2px; }
+.unit.dim{ background:#ddd; }
+.unit.death{ background:#7a3b3b; }
+.stack-col.hi .unit:not(.dim){ background:#e8828a; }
+
+.bar-col{ flex:1; display:flex; flex-direction:column; align-items:center; }
+.bar-col .fv{ font-size:0.65em; color:#666; margin-bottom:3px; }
+.bar-col .fill{ width:70%; background:#8a5a2b; border-radius:2px 2px 0 0; align-self:flex-end; }
+.bar-col.hi .fill{ background:#e8828a; }
+
+.fragment p{ color:#c0392b; margin:6px 0 2px; font-size:0.92em; }
+.eq{ color:#8a4a44; font-size:0.86em; margin:0 0 12px; opacity:0.9; }
+.box-fragment{
+  border:1.5px solid #c0392b; color:#c0392b; border-radius:6px;
+  padding:10px 16px; margin-top:14px; background:#fdf1f0; font-size:0.95em;
+}
+</style>
+
+<script>
+// Drives the bar highlighting from reveal.js's own fragment navigation,
+// so the arrow keys / clicker that already advance the deck are the same
+// control that steps through the convolution — no separate widget state.
+// Highlighting is isolated to the current step (like the standalone
+// widgets' render()), not cumulative: showing a fragment clears every
+// other step's highlight in the same step-through slide first.
+document.addEventListener('DOMContentLoaded', function () {
+  function setHi(fragment, on) {
+    var ids = fragment.dataset.highlight;
+    if (!ids) return;
+    ids.split(',').forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el) el.classList.toggle('hi', on);
+    });
+  }
+  if (window.Reveal) {
+    Reveal.on('fragmentshown', function (event) {
+      var fragment = event.fragment;
+      if (!fragment.dataset.highlight) return; // result box: leave prior highlight as-is
+      var list = fragment.closest('.fragment-list') || fragment.parentElement;
+      list.querySelectorAll('.fragment[data-highlight]').forEach(function (f) {
+        if (f !== fragment) setHi(f, false);
+      });
+      setHi(fragment, true);
+    });
+    Reveal.on('fragmenthidden', function (event) {
+      var fragment = event.fragment;
+      if (!fragment.dataset.highlight) return; // hiding the result box: leave prior highlight as-is
+      setHi(fragment, false);
+      var list = fragment.closest('.fragment-list') || fragment.parentElement;
+      var visibles = list.querySelectorAll('.fragment.visible[data-highlight]');
+      if (visibles.length) setHi(visibles[visibles.length - 1], true);
+    });
+  }
+});
+</script>
+```
+
+```{r helpers}
+# Small HTML builders shared by both step-through slides.
+
+bar_col <- function(id, n, dim = FALSE, cls = "unit") {
+  sq <- paste0('<div class="', cls, if (dim) ' dim' else '', '"></div>')
+  sprintf('<div class="stack-col" id="%s">%s</div>', id, paste(rep(sq, n), collapse = ""))
+}
+
+height_col <- function(id, value, max_value) {
+  h <- round(value / max_value * 90)
+  sprintf('<div class="bar-col" id="%s"><div class="fv">%.2f</div><div class="fill" style="height:%dpx;"></div></div>',
+          id, value, h)
+}
+
+axis_row <- function(labels) {
+  sprintf('<div class="axis">%s</div>', paste0('<span>', labels, '</span>', collapse = ""))
+}
+```
+
+# The Renewal Equation
+
+## Incidence & generation time {.smaller}
+
+Both panels come straight from the `I` and `omega` vectors defined once, in the setup chunk.
+
+```{r renewal-static-plot}
+df_inc <- data.frame(day = factor(seq_along(I)), I = I)
+df_om  <- data.frame(s = factor(seq_along(omega)), omega = omega)
+
+p1 <- ggplot(df_inc, aes(day, I)) +
+  geom_col(fill = "grey30") +
+  geom_text(aes(label = I), vjust = -0.4, size = 4) +
+  labs(x = "day", y = "incidence", title = "Incidence") +
+  ylim(0, max(I) + 1) +
+  theme_minimal(base_size = 13)
+
+p2 <- ggplot(df_om, aes(s, omega)) +
+  geom_col(fill = "#8a5a2b") +
+  geom_text(aes(label = omega), vjust = -0.4, size = 4) +
+  labs(x = "s", y = expression(omega(s)), title = "Generation time") +
+  ylim(0, max(omega) + 0.1) +
+  theme_minimal(base_size = 13)
+
+p1 + p2
+```
+
+## Building R_t, step by step {.smaller}
+
+```{r renewal-bars, results='asis'}
+t <- 5
+days <- seq_len(t)
+
+inc_cols <- vapply(days, function(day) bar_col(paste0("inc-day", day), I[day], dim = (day == t)),
+                    character(1))
+
+# Raw HTML is bookended in an explicit `{=html}` fence so pandoc passes it
+# through verbatim instead of trying to parse the <div> soup as native
+# Divs (which breaks when it spans multiple cat() calls / blank lines).
+cat("\n```{=html}\n")
+cat('<div class="step-container">\n')
+
+cat('<div class="step-block">\n')
+cat('<div class="row">', paste(inc_cols, collapse = ""), '</div>\n')
+cat(axis_row(ifelse(days == t, "t", paste0("t\u2212", t - days))), "\n")
+cat('</div>\n')
+
+s_idx <- seq_len(t - 1)
+om_cols <- vapply(s_idx, function(s) height_col(paste0("om-s", s), omega[s], max(omega)),
+                   character(1))
+cat('<div class="step-block">\n')
+cat('<div class="row">', paste(om_cols, collapse = ""), '</div>\n')
+cat(axis_row(paste0("s=", s_idx)), "\n")
+cat('</div>\n')
+
+cat('</div>\n')
+cat("\n```\n")
+```
+
+::: {.fragment-list}
+```{r renewal-fragments, results='asis'}
+# Reveal order: most recent contributing day first (s=1), stepping backward
+# into history — matches the tutorial widget's reveal order.
+s_order <- seq_len(t - 1)
+
+cat("\n```{=html}\n")
+for (k in seq_along(s_order)) {
+  s <- s_order[k]
+  day <- t - s
+  Iv <- I[day]; Wv <- omega[s]; prod <- Iv * Wv
+
+  cat(sprintf(
+    '<div class="fragment" data-fragment-index="%d" data-highlight="inc-day%d,om-s%d">
+       <p>Infections from day %d (I<sub>%d</sub>=%d) have a %.2f probability of causing a new infection today.</p>
+       <div class="eq">I(t\u2212%d)\u00d7\u03c9(%d) = I<sub>%d</sub>\u00d7\u03c9(%d) = %d\u00d7%.2f = <b>%.2f infectious individuals</b></div>
+     </div>\n',
+    k, day, s,
+    day, day, Iv, Wv,
+    s, s, day, s, Iv, Wv, prod
+  ))
+}
+
+sum_val <- sum(vapply(s_order, function(s) I[t - s] * omega[s], numeric(1)))
+Rt <- I[t] / sum_val
+terms <- paste(vapply(s_order, function(s) sprintf("I%d\u00d7\u03c9%d", t - s, s), character(1)),
+                collapse = " + ")
+
+cat(sprintf(
+  '<div class="fragment box-fragment" data-fragment-index="%d">
+     Delay-adjusted R<sub>%d</sub> = I<sub>%d</sub> / (%s) = %d / %.2f = <b>%.2f</b>
+   </div>\n',
+  length(s_order) + 1, t, t, terms, I[t], sum_val, Rt
+))
+cat("\n```\n")
+```
+
+:::
+
+# Delay-Adjusted CFR
+
+## Cases & onset-to-death {.smaller}
+
+Same pattern: `cases` and `delay` are defined once and drive both the static plot here and the step-through on the next slide.
+
+```{r cfr-static-plot}
+df_c <- data.frame(day = factor(seq_along(cases) - 1), cases = cases)
+df_f <- data.frame(s = factor(seq_along(delay) - 1), f = delay)
+df_d <- data.frame(day = factor(seq_along(deaths) - 1), deaths = deaths)
+
+case_ylim <- max(cases) + 1  # shared with gd so cases and deaths read on the same scale
+
+gc <- ggplot(df_c, aes(day, cases)) +
+  geom_col(fill = "grey30") +
+  geom_text(aes(label = cases), vjust = -0.4, size = 4) +
+  labs(x = "day of onset", y = "cases", title = "Incidence", subtitle = "by day of onset") +
+  ylim(0, case_ylim) +
+  theme_minimal(base_size = 13)
+
+gf <- ggplot(df_f, aes(s, f)) +
+  geom_col(fill = "#8a5a2b") +
+  geom_text(aes(label = f), vjust = -0.4, size = 4) +
+  labs(x = "s", y = "f(s)", title = "Onset-to-death") +
+  ylim(0, max(delay) + 0.1) +
+  theme_minimal(base_size = 13)
+
+gd <- ggplot(df_d, aes(day, deaths)) +
+  geom_col(fill = "#7a3b3b") +
+  geom_text(aes(label = deaths), vjust = -0.4, size = 4) +
+  labs(x = "day of death", y = "deaths", title = "Deaths", subtitle = "by day of death") +
+  ylim(0, case_ylim) +
+  theme_minimal(base_size = 13)
+
+cowplot::plot_grid(gc, gf, gd, labels = "AUTO", nrow = 1)
+```
+
+## Building the adjustment, step by step {.smaller}
+
+```{r cfr-bars, results='asis'}
+t3 <- 3
+is3 <- 0:t3
+
+case_cols <- vapply(is3, function(i) bar_col(paste0("cfr-case-i", i), cases[i + 1]), character(1))
+
+# Raw HTML is bookended in an explicit `{=html}` fence so pandoc passes it
+# through verbatim instead of trying to parse the <div> soup as native
+# Divs (which breaks when it spans multiple cat() calls / blank lines).
+cat("\n```{=html}\n")
+cat('<div class="step-container">\n')
+
+cat('<div class="step-block">\n')
+cat('<div class="row">', paste(case_cols, collapse = ""), '</div>\n')
+cat(axis_row(paste0("day ", is3)), "\n")
+cat('</div>\n')
+
+ss <- 0:3
+f_cols <- vapply(ss, function(s) height_col(paste0("cfr-f-s", s), delay[s + 1], max(delay)), character(1))
+cat('<div class="step-block">\n')
+cat('<div class="row">', paste(f_cols, collapse = ""), '</div>\n')
+cat(axis_row(paste0("s=", ss)), "\n")
+cat('</div>\n')
+
+death_cols <- vapply(is3, function(i) bar_col(paste0("cfr-death-i", i), deaths[i + 1], cls = "unit death"),
+                      character(1))
+cat('<div class="step-block">\n')
+cat('<div class="row">', paste(death_cols, collapse = ""), '</div>\n')
+cat(axis_row(paste0("day ", is3)), "\n")
+cat('</div>\n')
+
+cat('</div>\n')
+cat("\n```\n")
+```
+
+::: {.fragment-list}
+```{r cfr-fragments, results='asis'}
+# Reveal order: today's cases first (delay = 0), stepping backward through
+# earlier onset days as their required F-range grows.
+order3 <- t3:0
+
+cat("\n```{=html}\n")
+for (k in seq_along(order3)) {
+  i <- order3[k]
+  d <- t3 - i
+  ci <- cases[i + 1]; Fv <- cumF[d + 1]; prod <- ci * Fv
+  f_ids <- paste(paste0("cfr-f-s", 0:d), collapse = ",")
+
+  cat(sprintf(
+    '<div class="fragment" data-fragment-index="%d" data-highlight="cfr-case-i%d,%s">
+       <p>Cases with onset on day %d (c<sub>%d</sub>=%d) have a %.2f probability their outcome is known by day %d.</p>
+       <div class="eq">c(i)\u00d7F(t\u2212i) = c<sub>%d</sub>\u00d7F(%d) = %d\u00d7%.2f = <b>%.2f cases with known outcome</b></div>
+     </div>\n',
+    k, i, f_ids,
+    i, i, ci, Fv, t3,
+    i, d, ci, Fv, prod
+  ))
+}
+
+expected <- sum(vapply(order3, function(i) cases[i + 1] * cumF[t3 - i + 1], numeric(1)))
+Dt <- sum(deaths[seq_len(t3 + 1)])
+Ct <- sum(cases[seq_len(t3 + 1)])
+bt <- Dt / Ct
+pt <- Dt / expected
+terms3 <- paste(vapply(order3, function(i) sprintf("c%d\u00d7F(%d)", i, t3 - i), character(1)),
+                 collapse = " + ")
+
+cat(sprintf(
+  '<div class="fragment box-fragment" data-fragment-index="%d">
+     Naive CFR (b<sub>%d</sub>) = D<sub>%d</sub>/C<sub>%d</sub> = %d/%d = <b>%.2f</b><br>
+     Adjusted CFR (p<sub>%d</sub>) = D<sub>%d</sub> / (%s) = %d / %.1f = <b>%.2f</b>
+   </div>\n',
+  length(order3) + 1, t3, t3, t3, Dt, Ct, bt,
+  t3, t3, terms3, Dt, expected, pt
+))
+cat("\n```\n")
+```
+
+:::
+
+## Takeaways
+
+- Both methods replace a flat sum over history with a **weighted** sum — a convolution of counts with a delay distribution.
+- The weights answer "how far back to look" and "how much should each day count" at the same time.
+- Ignoring the delay biases both estimates **downward**, worst near the present, self-correcting only as the delay resolves.
+
+::: {.notes}
+Note on `deaths`: the source Rmd and slides only ever give the cumulative
+D_t, never a day-by-day breakdown. The `c(1,1,3,2)` used here is a
+pedagogical stand-in with D3 = 7 (naive CFR b3 = 7/19 = 0.37, adjusted
+CFR p3 = 7/14.3 = 0.49) — swap in the real daily counts if you have them.
+:::
